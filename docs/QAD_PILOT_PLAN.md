@@ -66,6 +66,10 @@ METHOD=qad ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
   EXP_NAME=qad_smoke_qad ./run_qad_pilot.sh
 ```
 
+The launcher automatically limits the default drift-client range to the
+configured `MAX_CLIENTS`. It can also be set explicitly, for example
+`DRIFT_CLIENTS=0-3`.
+
 Acceptance checks:
 
 - both runs terminate and write a server HDF5 file;

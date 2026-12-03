@@ -17,6 +17,15 @@ SIMULATIONS="${SIMULATIONS:-1}"
 SEED="${SEED:-42}"
 TRANSPORT_QUANT="${TRANSPORT_QUANT:-0}"
 
+# Default to the first ten clients in full runs, but never reference a client
+# outside the configured smoke-test population.
+if [ "$MAX_CLIENTS" -lt 10 ]; then
+    DEFAULT_DRIFT_CLIENTS="0-$((MAX_CLIENTS - 1))"
+else
+    DEFAULT_DRIFT_CLIENTS="0-9"
+fi
+DRIFT_CLIENTS="${DRIFT_CLIENTS:-$DEFAULT_DRIFT_CLIENTS}"
+
 OBJECTIVE="astra"
 FAKE_BITS=0
 CE_WEIGHT=0.0
@@ -49,7 +58,7 @@ fi
     --drift-transform label_swap \
     --drift-type abrupt \
     --drift-round "$DRIFT_ROUND" \
-    --drift-clients 0-9 \
+    --drift-clients "$DRIFT_CLIENTS" \
     --drift-seed 1234 \
     --model cnn \
     --astra \

@@ -613,7 +613,10 @@ if [ "$PARTITION_SOURCE" = "astra" ]; then
     if [[ "$DATASET" == Cifar10_astra* ]] || [[ "$DATASET" == Cifar100_astra* ]]; then
         ASTRA_GEN_ARGS+=(--output-dir "$DATASET")
     else
-        DATASET=$(uv run "$ASTRA_GEN_SCRIPT" "${ASTRA_GEN_ARGS[@]}" --print-name)
+        if ! DATASET=$(uv run "$ASTRA_GEN_SCRIPT" "${ASTRA_GEN_ARGS[@]}" --print-name); then
+            echo "[ERRO] Falha ao resolver o nome do dataset ASTRA. Abortando antes de iniciar servidor/clientes."
+            exit 1
+        fi
     fi
 
     IN_FEATURES=3
@@ -625,7 +628,10 @@ if [ "$PARTITION_SOURCE" = "astra" ]; then
         SKIP_ARG="--skip-if-exists"
     fi
     echo "[INFO] Partição ASTRA-FL: dataset=$DATASET | classes=$NUM_CLASSES | alpha=$DIRICHLET_ALPHA | p_seed=$PARTITION_SEED | transform=$EFF_DRIFT_TRANSFORM | clients=$EFF_DRIFT_CLIENTS"
-    uv run "$ASTRA_GEN_SCRIPT" "${ASTRA_GEN_ARGS[@]}" $SKIP_ARG
+    if ! uv run "$ASTRA_GEN_SCRIPT" "${ASTRA_GEN_ARGS[@]}" $SKIP_ARG; then
+        echo "[ERRO] Falha ao gerar/validar o dataset ASTRA. Abortando."
+        exit 1
+    fi
 elif [ "$DRIFT" -eq 1 ] || [ "$DATASET" = "Cifar10_drift" ] || [ "$DATASET" = "Cifar100_drift" ]; then
     if [ "$DATASET" = "Cifar100" ] || [ "$DATASET" = "Cifar100_drift" ]; then
         DATASET="Cifar100_drift"
