@@ -45,3 +45,40 @@ def astra_loss(student_logits, labels, student, reference_params, mu,
         )
         loss = loss + alpha * temperature ** 2 * kd
     return loss
+
+
+def qad_loss(student_logits, teacher_logits, student, reference_params, mu,
+             beta=1.0, temperature=1.0, labels=None, ce_weight=0.0):
+    """QAD objective for a fake-quantized student and frozen round teacher.
+
+    ``ce_weight=0`` reproduces the pure teacher-distribution objective used by
+    QAD. A positive value enables the hybrid CE+QAD variant needed to test
+    adaptation to concept drift. The proximal term keeps the ASTRA/FedProx
+    reference semantics and may be disabled with ``mu=0``.
+    """
+    import torch.nn.functional as F
+
+    if teacher_logits is None:
+        raise ValueError("QAD requires logits from the frozen round teacher")
+    if beta < 0 or ce_weight < 0 or temperature <= 0:
+        raise ValueError("QAD requires beta/ce_weight >= 0 and temperature > 0")
+    if ce_weight and labels is None:
+        raise ValueError("QAD cross-entropy requires labels")
+
+    loss = student_logits.new_zeros(())
+    if ce_weight:
+        loss = loss + ce_weight * F.cross_entropy(student_logits, labels)
+    if mu:
+        proximal = sum(
+            (param - reference_params[name]).square().sum()
+            for name, param in student.named_parameters() if param.requires_grad
+        )
+        loss = loss + mu / 2 * proximal
+    if beta:
+        kd = F.kl_div(
+            F.log_softmax(student_logits.float() / temperature, dim=1),
+            F.softmax(teacher_logits.float() / temperature, dim=1),
+            reduction="batchmean",
+        )
+        loss = loss + beta * temperature ** 2 * kd
+    return loss

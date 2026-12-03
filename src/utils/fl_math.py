@@ -2,6 +2,77 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+
+def _quantized_weight_names(model: nn.Module, layer_policy: str = "all"):
+    names = [name for name, param in model.named_parameters()
+             if param.requires_grad and name.endswith("weight")]
+    if layer_policy == "all":
+        return set(names)
+    if layer_policy == "hidden":
+        return set(names[1:-1]) if len(names) > 2 else set()
+    raise ValueError(f"Unknown fake-quant layer policy: {layer_policy}")
+
+
+def symmetric_fake_quantize(tensor: torch.Tensor, bits: int = 8):
+    """Return dequantized symmetric integer values and their quantization step."""
+    if bits < 2 or bits > 16:
+        raise ValueError("fake quantization bits must be in [2, 16]")
+    qmax = 2 ** (bits - 1) - 1
+    max_val = tensor.detach().abs().max()
+    step = max_val / qmax if max_val > 1e-12 else tensor.new_tensor(1.0)
+    quantized = torch.clamp(torch.round(tensor / step), -qmax, qmax) * step
+    return quantized, step
+
+
+def fake_quantize_model_weights_(model: nn.Module, bits: int = 8,
+                                 layer_policy: str = "all"):
+    """Fake-quantize trainable weights in-place and return float master backups.
+
+    Call before the student forward pass, run backward while the quantized
+    values are installed, then restore with ``restore_master_weights_`` before
+    the optimizer step. This provides a simple STE-like QAT/QAD path while the
+    optimizer continues updating full-precision master weights.
+    """
+    selected = _quantized_weight_names(model, layer_policy)
+    backups = {}
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name not in selected:
+                continue
+            backups[name] = param.detach().clone()
+            quantized, _ = symmetric_fake_quantize(param, bits)
+            param.copy_(quantized)
+    return backups
+
+
+def restore_master_weights_(model: nn.Module, backups: dict):
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name in backups:
+                param.copy_(backups[name])
+
+
+def apply_bin_distance_gradients_(model: nn.Module, bits: int = 8,
+                                  strength: float = 1.0,
+                                  layer_policy: str = "all"):
+    """Modulate gradients using normalized distance to quantization bins.
+
+    This is a stabilized QRPK-inspired variant: the normalized distance lies
+    approximately in [0, 0.5], and the multiplier is ``1 + strength*distance``.
+    Hence a zero strength is an exact no-op and gradients do not collapse near
+    bins as they can under direct multiplication by a very small raw distance.
+    """
+    if strength < 0:
+        raise ValueError("bin-distance gradient strength must be non-negative")
+    selected = _quantized_weight_names(model, layer_policy)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name not in selected or param.grad is None:
+                continue
+            quantized, step = symmetric_fake_quantize(param, bits)
+            normalized_distance = (param - quantized).abs() / step.clamp_min(1e-12)
+            param.grad.mul_(1.0 + strength * normalized_distance)
+
 def dequantization(global_state: dict) -> dict:
     """Reverte a quantização int8 para tensores float normais."""
     dequantized_state_dict = {}

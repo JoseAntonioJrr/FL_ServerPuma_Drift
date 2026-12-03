@@ -61,7 +61,8 @@ from synexp import LayerComplexityCalculator
 from prunning_nisp import prune_fc1
 from prunning_snip import snip_pruning, apply_mask
 from utils.network_utils import send_data, recv_data
-from utils.fl_math import quantization, dequantization, evaluate_model, set_parameters
+from utils.fl_math import (quantization, dequantization, evaluate_model, set_parameters,
+                           fake_quantize_model_weights_, restore_master_weights_)
 from utils.lhdq import lhdq_encode, lhdq_decode, is_lhdq_encoded
 from astra import astra_round_config
 
@@ -212,6 +213,10 @@ class FederatedLearningServer:
         self.rs_test_loss_orig = []
         self.rs_test_acc_drift = []
         self.rs_test_loss_drift = []
+        self.rs_test_acc_orig_quant = []
+        self.rs_test_loss_orig_quant = []
+        self.rs_test_acc_drift_quant = []
+        self.rs_test_loss_drift_quant = []
         self.rs_test_acc_clients = []
         self.rs_test_loss_clients = []
         self._cached_eval_state = {}
@@ -1294,6 +1299,10 @@ class FederatedLearningServer:
             safe_create_dset('rs_test_loss_orig', self.rs_test_loss_orig)
             safe_create_dset('rs_test_acc_drift', self.rs_test_acc_drift)
             safe_create_dset('rs_test_loss_drift', self.rs_test_loss_drift)
+            safe_create_dset('rs_test_acc_orig_quant', self.rs_test_acc_orig_quant)
+            safe_create_dset('rs_test_loss_orig_quant', self.rs_test_loss_orig_quant)
+            safe_create_dset('rs_test_acc_drift_quant', self.rs_test_acc_drift_quant)
+            safe_create_dset('rs_test_loss_drift_quant', self.rs_test_loss_drift_quant)
             safe_create_dset('rs_test_acc_clients', self.rs_test_acc_clients)
             safe_create_dset('rs_test_loss_clients', self.rs_test_loss_clients)
             safe_create_dset('rs_aux_simple_avg_acc', self.rs_aux_simple_avg_acc)
@@ -1321,6 +1330,14 @@ class FederatedLearningServer:
             hf.attrs['deterministic_selection'] = bool(getattr(self.args, 'deterministic_selection', False))
             hf.attrs['blend_gradual_eval'] = bool(getattr(self.args, 'blend_gradual_eval', False))
             hf.attrs['no_quant'] = bool(getattr(self.args, 'no_quant', False))
+            hf.attrs['local_objective'] = getattr(self.args, 'local_objective', 'astra')
+            hf.attrs['fake_quant_bits'] = getattr(self.args, 'fake_quant_bits', 0)
+            hf.attrs['eval_quant_bits'] = getattr(self.args, 'eval_quant_bits', 0)
+            hf.attrs['fake_quant_layers'] = getattr(self.args, 'fake_quant_layers', 'all')
+            hf.attrs['qad_beta'] = getattr(self.args, 'qad_beta', 1.0)
+            hf.attrs['qad_temperature'] = getattr(self.args, 'qad_temperature', 1.0)
+            hf.attrs['qad_ce_weight'] = getattr(self.args, 'qad_ce_weight', 0.0)
+            hf.attrs['bin_distance_strength'] = getattr(self.args, 'bin_distance_strength', 0.0)
             if getattr(self.args, 'drift', False):
                 hf.attrs['drift_enabled'] = True
                 hf.attrs['drift_type'] = getattr(self.args, 'drift_type', 'abrupt')
@@ -1599,6 +1616,31 @@ class FederatedLearningServer:
                         self.rs_test_acc_drift.append(g_drift_acc)
                         self.rs_test_loss_drift.append(g_drift_loss)
 
+                        # QAT/QAD must be judged at the target inference precision,
+                        # not only through the float master model used by FedAvg.
+                        eval_bits = getattr(self.args, 'eval_quant_bits', 0)
+                        if eval_bits:
+                            master_backups = fake_quantize_model_weights_(
+                                self.global_model, eval_bits,
+                                getattr(self.args, 'fake_quant_layers', 'all'))
+                            try:
+                                q_orig_acc, q_orig_loss = evaluate_model(
+                                    self.global_model, self.global_test_loader_p1)
+                                if self.global_test_loader_p2 is not None:
+                                    q_drift_acc, q_drift_loss = evaluate_model(
+                                        self.global_model, self.global_test_loader_p2)
+                                else:
+                                    q_drift_acc, q_drift_loss = q_orig_acc, q_orig_loss
+                            finally:
+                                restore_master_weights_(self.global_model, master_backups)
+                            self.rs_test_acc_orig_quant.append(q_orig_acc)
+                            self.rs_test_loss_orig_quant.append(q_orig_loss)
+                            self.rs_test_acc_drift_quant.append(q_drift_acc)
+                            self.rs_test_loss_drift_quant.append(q_drift_loss)
+                            logger.info(
+                                f"Round {round_num + 1}: Q{eval_bits} G-orig: {q_orig_acc:.2f}% "
+                                f"| Q{eval_bits} G-drift: {q_drift_acc:.2f}%")
+
                     if global_eval_mode == 'clients':
                         if c_mix_acc is not None:
                             self.rs_test_acc.append(c_mix_acc)
@@ -1785,6 +1827,15 @@ def parse_args():
                         help='Avalia C-mix com mistura phase1/phase2 durante janela gradual não-periódica')
     parser.add_argument('--no-quant', action='store_true',
                         help='Desativa quantização int8 no servidor')
+    # Metadata for reproducible QAT/QAD client experiments. Training remains client-side.
+    parser.add_argument('--local-objective', choices=['ce', 'astra', 'qad'], default='astra')
+    parser.add_argument('--fake-quant-bits', type=int, default=0)
+    parser.add_argument('--eval-quant-bits', type=int, default=0)
+    parser.add_argument('--fake-quant-layers', choices=['all', 'hidden'], default='all')
+    parser.add_argument('--qad-beta', type=float, default=1.0)
+    parser.add_argument('--qad-temperature', type=float, default=1.0)
+    parser.add_argument('--qad-ce-weight', type=float, default=0.0)
+    parser.add_argument('--bin-distance-strength', type=float, default=0.0)
     return parser.parse_args()
 
 def main():

@@ -50,9 +50,10 @@ from ALA_LoRA import ALA_LoRA
 from model import SimpleModel
 from utils.network_utils import send_data, recv_data
 from utils.fl_math import quantization, dequantization, evaluate_model, set_parameters
-from utils.fl_math import resize_model_to_pruned
+from utils.fl_math import (resize_model_to_pruned, fake_quantize_model_weights_,
+                           restore_master_weights_, apply_bin_distance_gradients_)
 from utils.lhdq import lhdq_encode, lhdq_decode, is_lhdq_encoded
-from astra import astra_loss
+from astra import astra_loss, qad_loss
 
 # --- CONFIGURAÇÃO DE OBSERVABILIDADE (LOGGING ENXUTO) ---
 logging.basicConfig(
@@ -118,7 +119,10 @@ def map_sequential_to_simplemodel(state_dict):
 #             quantized_state_dict[k] = v
 #     return quantized_state_dict
 
-def local_training(model, state_dict, prune, train_loader, test_loader, learning_rate=0.01, round_num=2, alaarg=1, ala=None, model_type='cnn', run_config=None, grad_accum=None, astra_config=None, local_epochs=None):
+def local_training(model, state_dict, prune, train_loader, test_loader, learning_rate=0.01, round_num=2, alaarg=1, ala=None, model_type='cnn', run_config=None, grad_accum=None, astra_config=None, local_epochs=None,
+                   local_objective='astra', fake_quant_bits=0, qad_beta=1.0,
+                   qad_temperature=1.0, qad_ce_weight=0.0,
+                   bin_distance_strength=0.0, fake_quant_layers='all'):
     # Verifica se os pesos precisam ser desquantizados (se não forem tensores)
     if state_dict and not isinstance(next(iter(state_dict.values())), torch.Tensor):
         state_dict = dequantization(state_dict)
@@ -172,7 +176,9 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
     if astra_enabled:
         reference_params = {name: p.detach().clone() for name, p in model.named_parameters()
                             if p.requires_grad}
-        if astra_config['alpha'] > 0:
+        needs_teacher = (local_objective == 'qad' or
+                         (local_objective == 'astra' and astra_config['alpha'] > 0))
+        if needs_teacher:
             teacher = copy.deepcopy(model).eval()
             for p in teacher.parameters():
                 p.requires_grad_(False)
@@ -244,23 +250,40 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
                 y = y.to(device)
 
                 optimizer.zero_grad()
+                teacher_logits = None
+                if teacher is not None:
+                    with torch.no_grad():
+                        teacher_logits = teacher(x)
+                        if isinstance(teacher_logits, dict):
+                            teacher_logits = teacher_logits['logits']
+
+                master_backups = {}
+                if fake_quant_bits:
+                    master_backups = fake_quantize_model_weights_(
+                        model, fake_quant_bits, fake_quant_layers)
                 output = model(x)
                 if isinstance(output, dict):
                     output = output["logits"]
 
-                if astra_enabled:
-                    teacher_logits = None
-                    if teacher is not None:
-                        with torch.no_grad():
-                            teacher_logits = teacher(x)
-                            if isinstance(teacher_logits, dict):
-                                teacher_logits = teacher_logits['logits']
+                if astra_enabled and local_objective == 'qad':
+                    loss = qad_loss(
+                        output, teacher_logits, model, reference_params,
+                        astra_config['mu'], beta=qad_beta,
+                        temperature=qad_temperature, labels=y,
+                        ce_weight=qad_ce_weight)
+                elif astra_enabled and local_objective == 'astra':
                     loss = astra_loss(output, y, model, reference_params,
                                       astra_config['mu'], astra_config['alpha'],
                                       astra_config['temperature'], teacher_logits)
                 else:
                     loss = loss_fn(output, y)
                 loss.backward()
+                if master_backups:
+                    restore_master_weights_(model, master_backups)
+                if bin_distance_strength:
+                    apply_bin_distance_gradients_(
+                        model, fake_quant_bits, bin_distance_strength,
+                        fake_quant_layers)
                 optimizer.step()
 
     del teacher, reference_params
@@ -553,7 +576,7 @@ def parse_args():
     parser.add_argument('--paca-min', type=int, default=1, help='Valor mínimo de PaCA no sorteio aleatório')
     parser.add_argument('--paca-max', type=int, default=12, help='Valor máximo de PaCA no sorteio aleatório')
     parser.add_argument('--paca-list', type=str, default=None, help='Lista de PaCAs pré-definidos por cliente (ex: "4,6,8,12"). O cliente usa o valor na posição client_idx %% len(lista)')
-    parser.add_argument('--prune', type=int, default=1, choices=[0, 1], help='Habilitar pruning adaptativo (0=sim, 1=não, default: 1)')
+    parser.add_argument('--prune', type=int, default=1, choices=[0, 1], help='Estado recebido/legado de pruning (1=ativado, 0=desativado)')
     parser.add_argument('--mode', type=str, default='centralized', choices=['centralized', 'decentralized'])
     parser.add_argument('--max-epochs', type=int, default=0, help='Limite de epocas no modo descentralizado (0 = infinito)')
     parser.add_argument('--delta-coding', action='store_true', help='Ativa LHDQ (Low Huffman-coded Delta Quantization) em vez de int8')
@@ -575,11 +598,28 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=None, help='Seed determinística opcional do cliente')
     parser.add_argument('--no-quant', action='store_true', help='Desativa quantização int8 no envio ao servidor')
     parser.add_argument('--local-epochs', type=int, default=None, help='Sobrescreve o número de épocas locais por rodada (ex: 1 para LoRA-CLIP/CNN)')
+    parser.add_argument('--local-objective', choices=['ce', 'astra', 'qad'], default='astra',
+                        help='Objetivo local CNN: CE, ASTRA legado ou QAD com teacher global congelado')
+    parser.add_argument('--fake-quant-bits', type=int, default=0,
+                        help='Bits da fake quantization no forward local (0 desativa)')
+    parser.add_argument('--fake-quant-layers', choices=['all', 'hidden'], default='all',
+                        help='Fake-quantiza todos os pesos ou preserva primeira/última camadas')
+    parser.add_argument('--qad-beta', type=float, default=1.0, help='Peso do KL teacher||student no QAD')
+    parser.add_argument('--qad-temperature', type=float, default=1.0, help='Temperatura do QAD')
+    parser.add_argument('--qad-ce-weight', type=float, default=0.0,
+                        help='Peso CE no QAD (0 = QAD puro; >0 = adaptação híbrida)')
+    parser.add_argument('--bin-distance-strength', type=float, default=0.0,
+                        help='Força da modulação QRPK-inspired dos gradientes')
 
     return parser.parse_args()
 
 def main():
     args = parse_args()
+
+    if args.local_objective == 'qad' and args.fake_quant_bits == 0:
+        raise ValueError('--local-objective qad requires --fake-quant-bits >= 2')
+    if args.bin_distance_strength and args.fake_quant_bits == 0:
+        raise ValueError('--bin-distance-strength requires --fake-quant-bits >= 2')
 
     if args.seed is not None:
         client_seed = args.seed + args.client_idx
@@ -935,6 +975,13 @@ def main():
                     grad_accum=getattr(args, 'grad_accum', 4),
                     astra_config=astra_config,
                     local_epochs=getattr(args, 'local_epochs', None),
+                    local_objective=args.local_objective,
+                    fake_quant_bits=args.fake_quant_bits,
+                    qad_beta=args.qad_beta,
+                    qad_temperature=args.qad_temperature,
+                    qad_ce_weight=args.qad_ce_weight,
+                    bin_distance_strength=args.bin_distance_strength,
+                    fake_quant_layers=args.fake_quant_layers,
                 )
                 client_training_time = time.time() - train_start
                 if personalized_acc is not None:

@@ -146,6 +146,14 @@ BLEND_GRADUAL_EVAL=0
 TRAIN_AUGMENT="none"
 NO_QUANT=0
 CLIENT_SEED=0
+LOCAL_OBJECTIVE="astra"
+FAKE_QUANT_BITS=0
+EVAL_QUANT_BITS=""
+FAKE_QUANT_LAYERS="all"
+QAD_BETA="1.0"
+QAD_TEMPERATURE="1.0"
+QAD_CE_WEIGHT="0.0"
+BIN_DISTANCE_STRENGTH="0.0"
 
 # ---- Função de Ajuda ----
 show_help() {
@@ -234,6 +242,14 @@ Opções ASTRA & Reprodutibilidade:
   --blend-gradual-eval        Avalia C-mix com mistura na janela gradual não-periódica
   --train-augment <none|astra> Augmentation de treino no cliente (padrão: none)
   --no-quant                  Desativa quantização int8 no transporte
+  --local-objective <modo>    ce, astra ou qad (padrão: astra)
+  --fake-quant-bits <n>       Bits simulados no forward local; 0 desativa
+  --eval-quant-bits <n>       Bits usados na avaliação global (padrão: fake-quant-bits)
+  --fake-quant-layers <modo>  all ou hidden (preserva primeira/última)
+  --qad-beta <val>            Peso do KL no QAD (padrão: 1.0)
+  --qad-temperature <val>     Temperatura do QAD (padrão: 1.0)
+  --qad-ce-weight <val>       Peso CE; 0 executa QAD puro
+  --bin-distance-strength <v> Modulação QRPK-inspired; 0 desativa
   --client-seed               Ativa seed determinística por cliente (automático em --partition-source astra)
 
 Opções de Rank Adaptativo:
@@ -382,6 +398,14 @@ while [ $# -gt 0 ]; do
         --train-augment) TRAIN_AUGMENT="$2"; shift 2 ;;
         --no-quant) NO_QUANT=1; shift 1 ;;
         --client-seed) CLIENT_SEED=1; shift 1 ;;
+        --local-objective) LOCAL_OBJECTIVE="$2"; shift 2 ;;
+        --fake-quant-bits) FAKE_QUANT_BITS="$2"; shift 2 ;;
+        --eval-quant-bits) EVAL_QUANT_BITS="$2"; shift 2 ;;
+        --fake-quant-layers) FAKE_QUANT_LAYERS="$2"; shift 2 ;;
+        --qad-beta) QAD_BETA="$2"; shift 2 ;;
+        --qad-temperature) QAD_TEMPERATURE="$2"; shift 2 ;;
+        --qad-ce-weight) QAD_CE_WEIGHT="$2"; shift 2 ;;
+        --bin-distance-strength) BIN_DISTANCE_STRENGTH="$2"; shift 2 ;;
 
         *) echo "❌ Argumento desconhecido: $1"; exit 1 ;;
     esac
@@ -457,6 +481,36 @@ if [ "$MODEL" = "clip" ] || [ "$MODEL" = "slm" ]; then
     fi
 fi
 
+if [ -z "$EVAL_QUANT_BITS" ]; then
+    EVAL_QUANT_BITS="$FAKE_QUANT_BITS"
+fi
+if [ "$FAKE_QUANT_BITS" -ne 0 ] && { [ "$FAKE_QUANT_BITS" -lt 2 ] || [ "$FAKE_QUANT_BITS" -gt 16 ]; }; then
+    echo "[ERRO] --fake-quant-bits deve ser 0 (desativado) ou estar entre 2 e 16."
+    exit 1
+fi
+if [ "$EVAL_QUANT_BITS" -ne 0 ] && { [ "$EVAL_QUANT_BITS" -lt 2 ] || [ "$EVAL_QUANT_BITS" -gt 16 ]; }; then
+    echo "[ERRO] --eval-quant-bits deve ser 0 ou estar entre 2 e 16."
+    exit 1
+fi
+if [ "$LOCAL_OBJECTIVE" = "qad" ]; then
+    if [ "$ASTRA" -ne 1 ]; then
+        echo "[ERRO] QAD requer --astra para receber a configuração e referência global por round."
+        exit 1
+    fi
+    if [ "$MODEL" != "cnn" ]; then
+        echo "[ERRO] O piloto QAD está validado apenas para --model cnn."
+        exit 1
+    fi
+    if [ "$FAKE_QUANT_BITS" -eq 0 ]; then
+        echo "[ERRO] QAD requer --fake-quant-bits >= 2."
+        exit 1
+    fi
+fi
+if [ "$BIN_DISTANCE_STRENGTH" != "0" ] && [ "$BIN_DISTANCE_STRENGTH" != "0.0" ] && [ "$FAKE_QUANT_BITS" -eq 0 ]; then
+    echo "[ERRO] --bin-distance-strength requer fake quantization ativa."
+    exit 1
+fi
+
 # ---- Exibição da Configuração ----
 echo "===================================="
 echo "[INFO] Configuração do Treinamento FL:"
@@ -501,6 +555,7 @@ fi
 if [ "$ASTRA" -eq 1 ] || [ "$PARTITION_SOURCE" = "astra" ]; then
     echo "  ASTRA: enabled=$ASTRA | partição=$PARTITION_SOURCE (α=$DIRICHLET_ALPHA, seed=$PARTITION_SEED) | global-eval=$GLOBAL_EVAL | augment=$TRAIN_AUGMENT"
 fi
+echo "  Objetivo local: $LOCAL_OBJECTIVE | fake-quant=${FAKE_QUANT_BITS}bit, eval-quant=${EVAL_QUANT_BITS}bit ($FAKE_QUANT_LAYERS) | QAD beta=$QAD_BETA CE=$QAD_CE_WEIGHT T=$QAD_TEMPERATURE | bin-distance=$BIN_DISTANCE_STRENGTH"
 if [ "$DRIFT" -eq 1 ] || [ "$DATASET" = "Cifar10_drift" ]; then
     echo "  Concept Drift: ATIVADO (Tipo: $DRIFT_TYPE | Round: $DRIFT_ROUND | Duração: $DRIFT_LENGTH | Clientes: $DRIFT_CLIENTS)"
 fi
@@ -702,6 +757,7 @@ for RUN in $(seq $START_RUN $END_RUN); do
         --run-id $RUN \
         --exp-name $EXP_NAME \
         --timestamp $TIMESTAMP"
+    SERVER_CMD="$SERVER_CMD --local-objective $LOCAL_OBJECTIVE --fake-quant-bits $FAKE_QUANT_BITS --eval-quant-bits $EVAL_QUANT_BITS --fake-quant-layers $FAKE_QUANT_LAYERS --qad-beta $QAD_BETA --qad-temperature $QAD_TEMPERATURE --qad-ce-weight $QAD_CE_WEIGHT --bin-distance-strength $BIN_DISTANCE_STRENGTH"
     if [ "$ADAPTIVE_PACA" -eq 1 ]; then
         SERVER_CMD="$SERVER_CMD --adaptive-paca"
         if [ -n "$ADAPTIVE_PACA_MIN" ]; then
@@ -812,6 +868,7 @@ for RUN in $(seq $START_RUN $END_RUN); do
             --run-id $RUN \
             --exp-name $EXP_NAME \
             --timestamp $TIMESTAMP"
+        CLIENT_CMD="$CLIENT_CMD --local-objective $LOCAL_OBJECTIVE --fake-quant-bits $FAKE_QUANT_BITS --fake-quant-layers $FAKE_QUANT_LAYERS --qad-beta $QAD_BETA --qad-temperature $QAD_TEMPERATURE --qad-ce-weight $QAD_CE_WEIGHT --bin-distance-strength $BIN_DISTANCE_STRENGTH"
         if [ "$DELTA_CODING" -eq 1 ]; then
             CLIENT_CMD="$CLIENT_CMD --delta-coding"
         fi
