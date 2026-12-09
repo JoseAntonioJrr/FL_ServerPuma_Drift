@@ -53,6 +53,7 @@ from utils.fl_math import quantization, dequantization, evaluate_model, set_para
 from utils.fl_math import resize_model_to_pruned
 from utils.lhdq import lhdq_encode, lhdq_decode, is_lhdq_encoded
 from astra import astra_loss
+from concept_memory import evaluate_concept_probe
 
 # --- CONFIGURAÇÃO DE OBSERVABILIDADE (LOGGING ENXUTO) ---
 logging.basicConfig(
@@ -575,6 +576,11 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=None, help='Seed determinística opcional do cliente')
     parser.add_argument('--no-quant', action='store_true', help='Desativa quantização int8 no envio ao servidor')
     parser.add_argument('--local-epochs', type=int, default=None, help='Sobrescreve o número de épocas locais por rodada (ex: 1 para LoRA-CLIP/CNN)')
+    parser.add_argument('--legacy-periodic-gradual', action='store_true', help='Usa o agendamento gradual periódico legado (subida na rodada 2)')
+    parser.add_argument('--concept-memory', type=int, default=0, help='Capacidade K da memória de conceitos no servidor (0 = desativado)')
+    parser.add_argument('--drift-detect-threshold', type=float, default=0.50, help='Limiar de salto na loss de treino para detecção de drift')
+    parser.add_argument('--memory-tau', type=float, default=0.50, help='Temperatura softmax da memória de conceitos')
+    parser.add_argument('--memory-probe-samples', type=int, default=128, help='Amostras de treino usadas na sondagem da memória')
 
     return parser.parse_args()
 
@@ -772,6 +778,7 @@ def main():
                 s.settimeout(120)
             previous_recv_state = {}
             previous_sent_state = {}
+            concept_slot_cache = {}
             phase1_train_cache = None
             phase2_train_cache = None
             phase1_test_cache = None
@@ -869,7 +876,19 @@ def main():
                             args.rank = server_r
                             if "lora" in run_config.get("model", {}):
                                 run_config["model"]["lora"]["r"] = server_r
+                client_probe_time = 0.0
                 global_state, _ = recv_data(s)
+                if isinstance(global_state, dict) and global_state.get("__concept_probe__"):
+                    probe_start = time.time()
+                    probe_reply = evaluate_concept_probe(
+                        model=model,
+                        probe_packet=global_state,
+                        train_loader=train_loader,
+                        slot_cache=concept_slot_cache,
+                    )
+                    client_probe_time = time.time() - probe_start
+                    send_data(s, probe_reply)
+                    global_state, _ = recv_data(s)
                 if global_state in ["skip", "idle"]:
                     logger.info(f"Client {args.client_idx}: Round {current_round} - NÃO selecionado pelo servidor (idle nesta rodada).")
                     try:

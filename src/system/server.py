@@ -64,6 +64,7 @@ from utils.network_utils import send_data, recv_data
 from utils.fl_math import quantization, dequantization, evaluate_model, set_parameters
 from utils.lhdq import lhdq_encode, lhdq_decode, is_lhdq_encoded
 from astra import astra_round_config
+from concept_memory import ConceptMemoryManager, ConceptProbeLatch
 
 # --- CONFIGURAÇÃO DE OBSERVABILIDADE (LOGGING) ---
 logging.basicConfig(
@@ -302,6 +303,30 @@ class FederatedLearningServer:
             if getattr(args, 'drift', False):
                 self.global_test_loader_p2 = self._build_global_test_loader(args.dataset, "phase2", args.batch_size)
             logger.info(f"Global official test loader carregado (mode={global_eval_mode}, drift={getattr(args, 'drift', False)})")
+
+        # --- Memória de Conceitos para Drift Recorrente ---
+        self.concept_memory = None
+        self.probe_latch = None
+        self.current_round_decision = None
+        if int(getattr(args, 'concept_memory', 0) or 0) > 0:
+            if args.model == 'clip':
+                init_trainable = get_trainable_state_dict(self.global_model)
+            elif args.model == 'slm':
+                init_trainable = get_trainable_state_dict_slm(self.global_model)
+            else:
+                init_trainable = self.global_model.state_dict()
+            self.concept_memory = ConceptMemoryManager(
+                max_slots=int(args.concept_memory),
+                num_classes=int(args.num_classes),
+                initial_state=init_trainable,
+                detect_threshold=float(getattr(args, 'drift_detect_threshold', 0.50)),
+                tau=float(getattr(args, 'memory_tau', 0.50)),
+            )
+            logger.info(
+                f"ConceptMemoryManager ativado: K={args.concept_memory}, "
+                f"detect_threshold={getattr(args, 'drift_detect_threshold', 0.50)}, "
+                f"tau={getattr(args, 'memory_tau', 0.50)}"
+            )
 
     def aggregate_models(self, model_list, global_model, client_weights=None):
         agg_state = global_model.copy()
@@ -873,6 +898,45 @@ class FederatedLearningServer:
                 client_rank = self.clients_info[client_id].get('current_rank', self.args.rank) if getattr(self.args, 'adaptive_rank', False) else self.args.rank
                 send_data(conn, client_rank)
 
+            # --- SONDAGEM DA MEMÓRIA DE CONCEITOS (apenas dados de treino locais do cliente) ---
+            probe_net_window = 0.0
+            if self.concept_memory is not None and self.probe_latch is not None:
+                probe_t0 = time.time()
+                with self.lock:
+                    probe_pkt, sent_vers = self.concept_memory.build_probe_packet_for_client(
+                        client_id=client_id,
+                        probe_samples=int(getattr(self.args, 'memory_probe_samples', 128)),
+                        quantize=not getattr(self.args, 'no_quant', False),
+                    )
+                probe_reply = None
+                try:
+                    probe_sent_b = send_data(conn, probe_pkt)
+                    probe_reply, _, probe_recv_b = recv_data(conn, return_bytes=True)
+                    if probe_reply is not None:
+                        with self.lock:
+                            self.concept_memory.mark_client_versions_received(client_id, sent_vers)
+                            self.sended_ammount[-1] += probe_sent_b / (1024 * 1024)
+                            self.received_ammount[-1] += probe_recv_b / (1024 * 1024)
+                finally:
+                    self.probe_latch.submit_and_wait(client_id, probe_reply, timeout=max(60.0, self.time_threshold * 0.5))
+                probe_net_window = time.time() - probe_t0
+                if probe_reply is None:
+                    logger.warning(f"Round {round_num}: Cliente {client_id} falhou durante sondagem da memória.")
+                    return
+                with self.lock:
+                    current_global_state = self.current_round_state.copy()
+                if self.args.model in ['clip', 'slm'] and round_num >= 1 and getattr(self.args, 'adaptive_paca', False):
+                    min_layer = self.total_encoder_layers - self.clients_info[client_id].get('current_paca', self.args.paca)
+                    if min_layer > 0:
+                        current_global_state = {k: v for k, v in current_global_state.items() if not self._is_excluded_by_paca(k, min_layer)}
+                if self.args.model in ['clip', 'slm'] and round_num >= 1 and getattr(self.args, 'adaptive_rank', False):
+                    ir = self.clients_info[client_id].get('current_rank', self.args.rank)
+                    for k, v in list(current_global_state.items()):
+                        if '.lora_A' in k:
+                            current_global_state[k] = v[:ir, :].clone()
+                        elif '.lora_B' in k or '.gate' in k:
+                            current_global_state[k] = v[:, :ir].clone()
+
             if round_num >= 2 and self.prune == 1 and self.args.model == 'cnn':
                 logger.info("--- SERVER: PRUNING START (Round 2) ---")
                 cnn_prune_start = time.time()
@@ -979,6 +1043,14 @@ class FederatedLearningServer:
                 self.args.astra_alpha, self.args.astra_temperature,
                 self.args.astra_local_epochs,
             ) if self.args.astra else {"enabled": False})
+            if self.concept_memory is not None and self.current_round_decision is not None and astra_config.get("enabled"):
+                cm_regime = self.current_round_decision.get("regime")
+                if cm_regime == "spawn":
+                    # Novo conceito: desativa teacher/proximal por 1 rodada para adaptação livre da nova cabeça
+                    astra_config = {**astra_config, "mu": 0.0, "alpha": 0.0}
+                elif cm_regime == "transition":
+                    # Janela de mistura gradual: garante teacher ativo na combinação limpa da memória
+                    astra_config = {**astra_config, "alpha": max(float(astra_config.get("alpha", 0.0)), float(self.args.astra_alpha))}
             send_data(conn, astra_config)
             logger.debug(f"Tamanho antes: {size_before:.2f} MB | Tamanho depois: {size_after:.2f} MB | Economia: {size_saved:.2f} MB")
             logger.info(f"Round {round_num}: Sent global model to client {client_id}")
@@ -1315,9 +1387,18 @@ class FederatedLearningServer:
             safe_create_dset('total_transmitted_per_round_Mb', self.total_transmitted_per_round)
             if self.rs_client_gamma:
                 safe_create_dset('rs_client_gamma', self.rs_client_gamma)
+            if self.concept_memory is not None:
+                safe_create_dset('cm_active_slot', self.concept_memory.history_active_slot, dtype=np.int32)
+                safe_create_dset('cm_num_slots', self.concept_memory.history_num_slots, dtype=np.int32)
+                safe_create_dset('cm_regime_code', self.concept_memory.history_regime_code, dtype=np.int32)
+                safe_create_dset('cm_damping_gamma', self.concept_memory.history_damping_gamma, dtype=np.float32)
+                safe_create_dset('cm_min_probe_loss', self.concept_memory.history_min_probe_loss, dtype=np.float32)
 
             hf.attrs['global_eval'] = getattr(self.args, 'global_eval', 'clients')
             hf.attrs['astra'] = bool(getattr(self.args, 'astra', False))
+            hf.attrs['concept_memory'] = int(getattr(self.args, 'concept_memory', 0) or 0)
+            hf.attrs['drift_detect_threshold'] = float(getattr(self.args, 'drift_detect_threshold', 0.50))
+            hf.attrs['memory_tau'] = float(getattr(self.args, 'memory_tau', 0.50))
             hf.attrs['deterministic_selection'] = bool(getattr(self.args, 'deterministic_selection', False))
             hf.attrs['blend_gradual_eval'] = bool(getattr(self.args, 'blend_gradual_eval', False))
             hf.attrs['no_quant'] = bool(getattr(self.args, 'no_quant', False))
@@ -1328,6 +1409,9 @@ class FederatedLearningServer:
                 hf.attrs['drift_length'] = getattr(self.args, 'drift_length', 5)
                 hf.attrs['drift_clients'] = getattr(self.args, 'drift_clients', '0')
                 hf.attrs['drift_freq'] = getattr(self.args, 'drift_freq', 0)
+                hf.attrs['legacy_periodic_gradual'] = bool(getattr(self.args, 'legacy_periodic_gradual', False))
+                if getattr(self.args, 'drift_freq', 0) > 0 and getattr(self.args, 'drift_type', '') == 'gradual':
+                    hf.attrs['periodic_gradual_start'] = 1 if getattr(self.args, 'legacy_periodic_gradual', False) else int(self.args.drift_freq)
 
     def _evaluate_client_mix(self, round_num):
         eval_clients = (sorted(self.client_idx) if getattr(self.args, 'deterministic_selection', False) else self.client_idx) if self.client_idx else (
@@ -1472,6 +1556,21 @@ class FederatedLearningServer:
                 selected_cids = [clientsid[i] for i in selected_indices]
                 logger.info(f"Round {round_num + 1}: Clientes selecionados ({len(selected_indices)}/{total_connected}): {sorted(selected_cids)}")
 
+                if self.concept_memory is not None:
+                    def _resolve_cm_probe(probe_replies, _rnum=round_num + 1):
+                        with self.lock:
+                            avg_l, avg_a = self.concept_memory.aggregate_probe_replies(probe_replies)
+                            decision = self.concept_memory.prepare_round(
+                                _rnum, avg_l, avg_a, template_state=self.current_round_state
+                            )
+                            self.current_round_decision = decision
+                            self.current_round_state = decision["start_state"]
+                            self.size_before_cache = {}
+                    self.probe_latch = ConceptProbeLatch(len(selected_indices), _resolve_cm_probe)
+                else:
+                    self.probe_latch = None
+                    self.current_round_decision = None
+
                 # Notifica os clientes não selecionados (idle) para pularem o treino nesta rodada
                 for i in range(total_connected):
                     if i not in selected_indices:
@@ -1516,6 +1615,11 @@ class FederatedLearningServer:
                         safe_client_weights = list(client_weights)
                     
                     aggregated_state = self.aggregate_models(safe_client_updates, self.global_state, safe_client_weights)
+                    if self.concept_memory is not None and self.current_round_decision is not None:
+                        with self.lock:
+                            aggregated_state = self.concept_memory.finalize_round(
+                                round_num + 1, aggregated_state, self.current_round_decision
+                            )
                     del safe_client_updates, safe_client_weights
                     import gc; gc.collect()
                     if hasattr(self.args, 'device') and torch.device(self.args.device).type == 'cuda':
@@ -1783,8 +1887,18 @@ def parse_args():
                         help='Ordena IDs conectados antes do sorteio de clientes por rodada')
     parser.add_argument('--blend-gradual-eval', action='store_true',
                         help='Avalia C-mix com mistura phase1/phase2 durante janela gradual não-periódica')
+    parser.add_argument('--legacy-periodic-gradual', action='store_true',
+                        help='Usa o agendamento gradual periódico legado (subida iniciando na rodada 2 em vez da rodada L)')
     parser.add_argument('--no-quant', action='store_true',
                         help='Desativa quantização int8 no servidor')
+    parser.add_argument('--concept-memory', type=int, default=0,
+                        help='Capacidade K da memória de conceitos recorrentes (0 = desativado)')
+    parser.add_argument('--drift-detect-threshold', type=float, default=0.50,
+                        help='Limiar de salto na loss de treino para detectar drift/transição (default: 0.50)')
+    parser.add_argument('--memory-tau', type=float, default=0.50,
+                        help='Temperatura softmax para ponderação dos conceitos da memória (default: 0.50)')
+    parser.add_argument('--memory-probe-samples', type=int, default=128,
+                        help='Número de amostras de treino local por cliente para sondar a memória (default: 128)')
     return parser.parse_args()
 
 def main():

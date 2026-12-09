@@ -252,10 +252,21 @@ class DriftScheduleTests(unittest.TestCase):
         self.assertEqual([phase_for_round(r, args_pa).phase for r in range(1, 12)],
                          ["phase1"] * 4 + ["phase2"] * 5 + ["phase1"] * 2)
 
-        # Periódico gradual (freq=3 -> r in {0.0, 0.5, 1.0}, depois {1.0, 0.5, 0.0})
+        # Periódico gradual padrão (inicia na rodada L: para L=3, rodadas 1..2 em phase1 alpha=0.0, rodada 3 sobe para 0.5)
         args_pg = types.SimpleNamespace(drift=True, drift_type="gradual", drift_round=10, drift_length=5, drift_freq=3)
-        alphas = [phase_for_round(r, args_pg).alpha for r in range(1, 7)]
-        self.assertEqual(alphas, [0.0, 0.5, 1.0, 1.0, 0.5, 0.0])
+        self.assertEqual([phase_for_round(r, args_pg).phase for r in range(1, 5)],
+                         ["phase1", "phase1", "blend", "blend"])
+        alphas = [phase_for_round(r, args_pg).alpha for r in range(1, 8)]
+        self.assertEqual(alphas, [0.0, 0.0, 0.5, 1.0, 1.0, 0.5, 0.0])
+
+        # Periódico gradual L=5: rodadas 1..4 em phase1 (0.0), subida inicia exatamente na rodada 5 (0.25)
+        args_pg5 = types.SimpleNamespace(drift=True, drift_type="gradual", drift_round=10, drift_length=5, drift_freq=5)
+        self.assertEqual([phase_for_round(r, args_pg5).alpha for r in range(1, 11)],
+                         [0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.75])
+
+        # Modo legado (subida na rodada 2)
+        alphas_leg = [phase_for_round(r, args_pg, legacy_periodic_gradual=True).alpha for r in range(1, 7)]
+        self.assertEqual(alphas_leg, [0.0, 0.5, 1.0, 1.0, 0.5, 0.0])
 
         # Sem drift
         args_off = types.SimpleNamespace(drift=False)

@@ -24,7 +24,11 @@ import matplotlib.ticker as ticker
 _SRC_DIR = Path(__file__).resolve().parent.parent.parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
-from utils.drift_schedule import phase_for_round
+from utils.drift_schedule import (
+    periodic_gradual_alpha_schedule,
+    periodic_gradual_up_mask,
+    phase_for_round,
+)
 
 plt.rcParams.update({
     'font.size': 12,
@@ -51,12 +55,18 @@ def _extract_server_metrics(hf):
         g_orig = np.array(hf['rs_test_acc_orig'], dtype=float)
         g_drift = np.array(hf['rs_test_acc_drift'], dtype=float)
         n = min(len(g_orig), len(g_drift))
+        is_legacy_pg = (
+            str(hf.attrs.get('drift_type', '')) == 'gradual'
+            and int(hf.attrs.get('drift_freq', L)) > 0
+            and int(hf.attrs.get('periodic_gradual_start', 1)) < int(hf.attrs.get('drift_freq', L))
+        )
         args = types.SimpleNamespace(
             drift=True,
             drift_type=str(hf.attrs.get('drift_type', 'abrupt')),
             drift_round=int(hf.attrs.get('drift_round', 10)),
             drift_length=int(hf.attrs.get('drift_length', 5)),
             drift_freq=int(hf.attrs.get('drift_freq', L)),
+            legacy_periodic_gradual=is_legacy_pg,
         )
         g_active = np.empty(n, dtype=float)
         for r in range(1, n + 1):
@@ -74,6 +84,7 @@ def _extract_server_metrics(hf):
             'clients': np.array(hf['rs_test_acc_clients'], dtype=float)[:n] if 'rs_test_acc_clients' in hf else None,
             'aux': np.array(hf['rs_aux_simple_avg_acc'], dtype=float)[:n] if 'rs_aux_simple_avg_acc' in hf else None,
             'has_official': True,
+            'legacy_periodic_gradual': is_legacy_pg,
         }
     acc = np.array(hf['rs_test_acc'], dtype=float)
     return {
@@ -96,7 +107,10 @@ def load_runs_rich(exp):
         return np.empty((0, 0)), {}
     n = min(len(it['active']) for it in items)
     active = np.array([it['active'][:n] for it in items])
-    meta = {'has_official': all(it['has_official'] for it in items)}
+    meta = {
+        'has_official': all(it['has_official'] for it in items),
+        'legacy_periodic_gradual': all(it.get('legacy_periodic_gradual', False) for it in items),
+    }
     for key in ('orig', 'drift', 'clients', 'aux'):
         if all(it[key] is not None for it in items):
             meta[key] = np.array([it[key][:n] for it in items])
@@ -105,14 +119,9 @@ def load_runs_rich(exp):
     return active, meta
 
 
-def alpha_schedule(n_rounds, L=L):
+def alpha_schedule(n_rounds, L=L, legacy=False):
     """Mesma fórmula de drift_schedule.py (drift periódico gradual)."""
-    a = []
-    for t in range(1, n_rounds + 1):
-        p, s = (t - 1) // L, (t - 1) % L
-        r = s / (L - 1) if L > 1 else 0.0
-        a.append(r if p % 2 == 0 else 1.0 - r)
-    return np.array(a)
+    return np.array(periodic_gradual_alpha_schedule(n_rounds, L=L, legacy=legacy))
 
 
 def abrupt_phase(n_rounds, L=L):
@@ -243,7 +252,8 @@ def main():
 
     n = G.shape[1]
     rounds = np.arange(1, n + 1)
-    alpha = alpha_schedule(n)
+    is_legacy_g = bool(G_meta.get('legacy_periodic_gradual', False))
+    alpha = alpha_schedule(n, legacy=is_legacy_g)
     ceiling = 100.0 * np.maximum(alpha, 1.0 - alpha)
 
     gm = G.mean(0)
@@ -336,7 +346,7 @@ def main():
     print(f"[OK] Salvo: {p08}")
 
     # ---------- 09: acc vs alpha (histerese: G-active + decomposição G-orig/G-drift) ----------
-    up = ((rounds - 1) // L) % 2 == 0
+    up = np.array(periodic_gradual_up_mask(n, L=L, legacy=is_legacy_g))
     levels = np.unique(np.round(alpha, 2))
     has_decomp = G_meta.get('orig') is not None and G_meta.get('drift') is not None
 

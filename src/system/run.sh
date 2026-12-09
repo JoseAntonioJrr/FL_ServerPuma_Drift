@@ -143,9 +143,15 @@ ASTRA_LOCAL_EPOCHS="5"
 GLOBAL_EVAL="clients"
 DETERMINISTIC_SELECTION=0
 BLEND_GRADUAL_EVAL=0
+LEGACY_PERIODIC_GRADUAL=0
 TRAIN_AUGMENT="none"
 NO_QUANT=0
 CLIENT_SEED=0
+
+CONCEPT_MEMORY=0
+DRIFT_DETECT_THRESHOLD="0.50"
+MEMORY_TAU="0.50"
+MEMORY_PROBE_SAMPLES="128"
 
 # ---- Função de Ajuda ----
 show_help() {
@@ -379,9 +385,14 @@ while [ $# -gt 0 ]; do
         --global-eval) GLOBAL_EVAL="$2"; shift 2 ;;
         --deterministic-selection) DETERMINISTIC_SELECTION=1; shift 1 ;;
         --blend-gradual-eval) BLEND_GRADUAL_EVAL=1; shift 1 ;;
+        --legacy-periodic-gradual) LEGACY_PERIODIC_GRADUAL=1; shift 1 ;;
         --train-augment) TRAIN_AUGMENT="$2"; shift 2 ;;
         --no-quant) NO_QUANT=1; shift 1 ;;
         --client-seed) CLIENT_SEED=1; shift 1 ;;
+        --concept-memory) CONCEPT_MEMORY="$2"; shift 2 ;;
+        --drift-detect-threshold) DRIFT_DETECT_THRESHOLD="$2"; shift 2 ;;
+        --memory-tau) MEMORY_TAU="$2"; shift 2 ;;
+        --memory-probe-samples) MEMORY_PROBE_SAMPLES="$2"; shift 2 ;;
 
         *) echo "❌ Argumento desconhecido: $1"; exit 1 ;;
     esac
@@ -739,6 +750,12 @@ for RUN in $(seq $START_RUN $END_RUN); do
     if [ "$BLEND_GRADUAL_EVAL" -eq 1 ]; then
         SERVER_CMD="$SERVER_CMD --blend-gradual-eval"
     fi
+    if [ "$LEGACY_PERIODIC_GRADUAL" -eq 1 ]; then
+        SERVER_CMD="$SERVER_CMD --legacy-periodic-gradual"
+    fi
+    if [ "$CONCEPT_MEMORY" -gt 0 ]; then
+        SERVER_CMD="$SERVER_CMD --concept-memory $CONCEPT_MEMORY --drift-detect-threshold $DRIFT_DETECT_THRESHOLD --memory-tau $MEMORY_TAU --memory-probe-samples $MEMORY_PROBE_SAMPLES"
+    fi
     if [ "$NO_QUANT" -eq 1 ]; then
         SERVER_CMD="$SERVER_CMD --no-quant"
     fi
@@ -778,6 +795,12 @@ for RUN in $(seq $START_RUN $END_RUN); do
         DRIFT_FLAGS=""
         if [ "$DRIFT" -eq 1 ]; then
             DRIFT_FLAGS="--drift --drift-type $DRIFT_TYPE --drift-round $DRIFT_ROUND --drift-length $DRIFT_LENGTH --drift-clients $DRIFT_CLIENTS --drift-freq $DRIFT_FREQ"
+            if [ "$LEGACY_PERIODIC_GRADUAL" -eq 1 ]; then
+                DRIFT_FLAGS="$DRIFT_FLAGS --legacy-periodic-gradual"
+            fi
+        fi
+        if [ "$CONCEPT_MEMORY" -gt 0 ]; then
+            DRIFT_FLAGS="$DRIFT_FLAGS --concept-memory $CONCEPT_MEMORY --drift-detect-threshold $DRIFT_DETECT_THRESHOLD --memory-tau $MEMORY_TAU --memory-probe-samples $MEMORY_PROBE_SAMPLES"
         fi
 
         # Distribuição round-robin de GPUs

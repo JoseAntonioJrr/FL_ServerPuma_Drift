@@ -52,12 +52,18 @@ def extract_active_global_acc(hf):
         g_orig = np.array(hf['rs_test_acc_orig'], dtype=float)
         g_drift = np.array(hf['rs_test_acc_drift'], dtype=float)
         n = min(len(g_orig), len(g_drift))
+        is_legacy_pg = (
+            str(hf.attrs.get('drift_type', '')) == 'gradual'
+            and int(hf.attrs.get('drift_freq', 0)) > 0
+            and int(hf.attrs.get('periodic_gradual_start', 1)) < int(hf.attrs.get('drift_freq', 0))
+        )
         args = types.SimpleNamespace(
             drift=True,
             drift_type=str(hf.attrs.get('drift_type', 'abrupt')),
             drift_round=int(hf.attrs.get('drift_round', 10)),
             drift_length=int(hf.attrs.get('drift_length', 5)),
             drift_freq=int(hf.attrs.get('drift_freq', 0)),
+            legacy_periodic_gradual=is_legacy_pg,
         )
         g_active = np.empty(n, dtype=float)
         for r in range(1, n + 1):
