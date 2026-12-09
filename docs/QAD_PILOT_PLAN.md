@@ -41,7 +41,33 @@ The teacher is copied after loading/resizing the received global model, frozen,
 and evaluated on each local batch with `no_grad`. It is fixed for that client's
 entire local update in the round.
 
+## Result audit (2026-12-09)
+
+The first `qad_pilot_*_w8_prune1` batch is **not usable**. All five methods
+collapsed to near-chance global accuracy while client-local accuracy stayed
+between ~48% and 93%, which isolated the problem to server-side pruning and
+aggregation rather than QAD. Three defects were found and fixed:
+
+1. `_adjust_pruning_with_history` treated `training_time=None` as a number and
+   raised `TypeError`, so a client that missed its first round stayed broken for
+   every later round.
+2. `prune_and_restructure` returns a **list of mask tensors**, but aggregation
+   indexed it with parameter-name strings. The lookup silently failed and fell
+   back to prefix slicing, moving retained filters into the wrong global
+   channels. Aggregation now builds an explicit parameter-to-mask scatter.
+3. Pruned positions were written back as zeros. Any filter pruned by every
+   sampled client was erased permanently. Aggregation now keeps the current
+   global value where a client has no support, and the classifier is no longer
+   pruned. The FC input selection also used `.repeat()` (tiling the channel
+   mask) instead of `.repeat_interleave()` (contiguous spatial blocks).
+
+Keep the old folders only as bug evidence. The next run should be a short
+`PRUNE=0` smoke to validate QAD on the clean aggregation path, followed by a
+short `PRUNE=1` smoke that exercises the fixed scatter. Do not re-extract the
+old folders.
+
 ## Run order
+
 
 ### 1. Environment and tests
 
@@ -55,15 +81,27 @@ uv run python -m unittest discover -s tests -v
 
 ### 2. Small smoke tests
 
-Use two clients per round, four total clients, four rounds, and drift at round 3.
+First run the two methods that isolate the objective without pruning. This is
+the fastest gate: it checks QAD itself and avoids the pruning path entirely.
 
 ```bash
 cd src/system
-METHOD=baseline ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
-  EXP_NAME=qad_smoke_baseline ./run_qad_pilot.sh
+PRUNE=0 METHOD=baseline ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
+  EXP_NAME=qad_smoke_noprune_baseline ./run_qad_pilot.sh
 
-METHOD=qad ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
-  EXP_NAME=qad_smoke_qad ./run_qad_pilot.sh
+PRUNE=0 METHOD=qad ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
+  EXP_NAME=qad_smoke_noprune_qad ./run_qad_pilot.sh
+```
+
+Only after those pass, run a short pruned smoke to exercise the fixed
+mask/scatter path:
+
+```bash
+PRUNE=1 METHOD=baseline ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
+  EXP_NAME=qad_smoke_prune_baseline ./run_qad_pilot.sh
+
+PRUNE=1 METHOD=qad ROUNDS=4 DRIFT_ROUND=3 CLIENTS_PER_ROUND=2 MAX_CLIENTS=4 \
+  EXP_NAME=qad_smoke_prune_qad ./run_qad_pilot.sh
 ```
 
 The launcher automatically limits the default drift-client range to the
@@ -73,8 +111,10 @@ configured `MAX_CLIENTS`. It can also be set explicitly, for example
 Acceptance checks:
 
 - both runs terminate and write a server HDF5 file;
-- server log reports pruning from round 2;
-- client logs report fewer trainable parameters after pruning;
+- for `PRUNE=1`, the server log reports pruning from round 2 and client logs
+  report fewer trainable parameters after pruning;
+- for `PRUNE=0`, no pruning is reported and `G-orig`/`G-drift` climb above chance
+  within the four rounds;
 - QAD does not produce NaN/Inf losses;
 - HDF5 attributes identify the objective and fake-quant bit-width;
 - `G-orig`, `G-drift`, and `C-mix` all contain four points.

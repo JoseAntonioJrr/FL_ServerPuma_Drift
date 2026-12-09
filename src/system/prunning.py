@@ -60,23 +60,34 @@ def prune_and_restructure(model, pruning_rate = 0.5, n_in = 1, size_fc = 25, dat
             n_in = n_out
 
         if isinstance(module, nn.Linear):            
-            
-            # realiza o prunning e substitui os pesos por 0
-            prune.ln_structured(module, name='weight', amount=pruning_rate, n=2, dim=0)
-            masks.append(list(model_copy.buffers())[0])
-            prune.remove(module, 'weight')
+            is_last_layer = (n == index_last_layer)
+            if is_last_layer:
+                # The classifier is never restructured ("não reestrutura a
+                # última camada"). Pruning its rows used to zero whole output
+                # classes permanently, because they were then written back as 0.
+                masks.append(torch.ones_like(module.weight))
+                indices_not_remove_perceptron = torch.ones(
+                    module.weight.shape[0], dtype=torch.bool)
+            else:
+                # realiza o prunning e substitui os pesos por 0
+                prune.ln_structured(module, name='weight', amount=pruning_rate, n=2, dim=0)
+                masks.append(list(model_copy.buffers())[0])
+                prune.remove(module, 'weight')
 
-            # filtra onde não é 0
-            indices_not_remove_perceptron = module.weight.abs().sum(dim=1) != 0
+                # filtra onde não é 0
+                indices_not_remove_perceptron = module.weight.abs().sum(dim=1) != 0
 
             # filtra os pesos da camada
             if first_linear:
                 if data in ('Cifar100', 'Cifar10', 'Cifar10_drift', 'Cifar100_drift') or str(data).startswith(('Cifar10_astra', 'Cifar100_astra')):
                     print('oi')
-                    indices_not_remove_weight = indices_not_remove_weight.repeat(25)
+                    # repeat() tiles the whole channel mask; we need each retained
+                    # channel to contribute a contiguous spatial block (the flat
+                    # layout is C-major: ``c * spatial + s``).
+                    indices_not_remove_weight = indices_not_remove_weight.repeat_interleave(25)
                 if data=='MNIST':
                     print('xau')
-                    indices_not_remove_weight = indices_not_remove_weight.repeat(16)
+                    indices_not_remove_weight = indices_not_remove_weight.repeat_interleave(16)
                 first_linear = False
                 
                 n_in = sum(indices_not_remove_weight)
@@ -84,15 +95,6 @@ def prune_and_restructure(model, pruning_rate = 0.5, n_in = 1, size_fc = 25, dat
             
             # remove os pesos que não serão utilizados
             weight_prunned = module.weight[:, indices_not_remove_weight]
-            # aplica o filtragem nos neuronios com valores 0
-            if data in ('Cifar100', 'Cifar100_drift') or str(data).startswith('Cifar100_astra'):
-                ind=100
-            else:
-                ind=10
-            if n == index_last_layer: # não reestrutura a ultima camada
-                indices_not_remove_perceptron = torch.tensor([True] * ind)
-                masks[-1] = masks[-1] + 1
-            
             weight_prunned = weight_prunned[indices_not_remove_perceptron]
                 
             if module.bias is not None:

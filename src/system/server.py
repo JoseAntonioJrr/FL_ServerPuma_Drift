@@ -287,6 +287,9 @@ class FederatedLearningServer:
         
         # Dicionário para armazenar máscaras por cliente
         self.client_masks = {}
+        # Mapa nome-do-parâmetro -> (índices de saída, índices de entrada) para
+        # recolocar updates podados na estrutura densa do modelo global.
+        self.client_mask_map = {}
         
         initial_phase = "phase1" if getattr(args, 'drift', False) else None
         self.test_loader = self.load_test_data(args.dataset, args.test_client_idx, args.batch_size, phase=initial_phase)
@@ -372,35 +375,126 @@ class FederatedLearningServer:
             
         return local_val.ndim == global_val.ndim
     
+    def _build_client_mask_map(self, client_id, masks):
+        """Convert ``prune_and_restructure``'s per-layer masks into per-parameter
+        ``(out_indices, in_indices)`` scatters.
+
+        ``prune_and_restructure`` returns a list of mask tensors in the same order
+        as the model's Conv2d/Linear modules (not a dict keyed by parameter name).
+        The old aggregation indexed that list with a string key, silently failed,
+        and fell back to prefix slicing, which moved magnitude-pruned filters
+        into the wrong global channels.
+        """
+        if not masks:
+            self.client_mask_map.pop(client_id, None)
+            return
+
+        prunable = [
+            (name, module) for name, module in self.global_model.named_modules()
+            if isinstance(module, (nn.Conv2d, nn.Linear))
+        ]
+        if len(prunable) != len(masks):
+            logger.warning(
+                "Client %s: %d pruning masks for %d prunable layers; "
+                "falling back to shape-based alignment.",
+                client_id, len(masks), len(prunable))
+            self.client_mask_map.pop(client_id, None)
+            return
+
+        def _retained(mask):
+            mask = torch.as_tensor(mask)
+            if mask.ndim <= 1:
+                return None
+            reduce_dims = tuple(range(1, mask.ndim))
+            return (mask.abs().sum(dim=reduce_dims) > 0).nonzero(as_tuple=False).flatten()
+
+        mask_map = {}
+        prev_idx = None
+        prev_out = None
+        prev_is_conv = False
+        for (name, module), mask in zip(prunable, masks):
+            out_idx = _retained(mask)
+            if out_idx is None:
+                self.client_mask_map.pop(client_id, None)
+                return
+            out_idx = out_idx.to(device=self.args.device)
+
+            if prev_idx is None:
+                n_in = module.in_channels if isinstance(module, nn.Conv2d) else module.in_features
+                in_idx = torch.arange(n_in, device=self.args.device)
+            elif isinstance(module, nn.Linear) and prev_is_conv:
+                # Flatten: global column c*spatial+s belongs to retained channel c.
+                spatial = module.in_features // int(prev_out)
+                offsets = torch.arange(spatial, device=self.args.device)
+                in_idx = (prev_idx[:, None] * spatial + offsets[None, :]).reshape(-1)
+            else:
+                in_idx = prev_idx
+
+            mask_map[f"{name}.weight"] = (out_idx, in_idx)
+            if getattr(module, 'bias', None) is not None:
+                mask_map[f"{name}.bias"] = (out_idx, None)
+
+            prev_idx = out_idx
+            prev_out = (module.out_channels if isinstance(module, nn.Conv2d)
+                        else module.out_features)
+            prev_is_conv = isinstance(module, nn.Conv2d)
+
+        self.client_mask_map[client_id] = mask_map
+
+    def _scatter_to_global(self, local_val, global_val, out_idx, in_idx):
+        """Scatter a pruned local tensor into a dense global tensor.
+
+        Positions the client pruned are left at their current global value instead
+        of being zeroed. Zero-filling made every round permanently erase filters
+        that were pruned by all sampled clients, which is what collapsed the
+        global model to chance accuracy in the pilot logs.
+        """
+        aligned = global_val.clone()
+        try:
+            if len(out_idx) != local_val.shape[0]:
+                return None
+            if local_val.ndim == 1:
+                aligned[out_idx] = local_val
+            elif local_val.ndim == 2:
+                if in_idx is None or len(in_idx) != local_val.shape[1]:
+                    return None
+                aligned[out_idx[:, None], in_idx[None, :]] = local_val
+            elif local_val.ndim == 4:
+                if in_idx is None or len(in_idx) != local_val.shape[1]:
+                    return None
+                aligned[out_idx[:, None], in_idx[None, :]] = local_val
+            else:
+                return None
+        except (IndexError, RuntimeError) as exc:
+            logger.warning("Mask scatter failed (%s); keeping global value.", exc)
+            return None
+        return aligned
+
     def _align_to_global_structure(self, local_val, global_val, key, model_state, client_idx):
         if local_val.shape == global_val.shape:
             return local_val
-        
-        if client_idx in self.client_masks and key in self.client_masks[client_idx]:
-            return self._align_with_mask(local_val, global_val, self.client_masks[client_idx][key])
-        
+
+        mask_map = self.client_mask_map.get(client_idx)
+        if mask_map and key in mask_map:
+            out_idx, in_idx = mask_map[key]
+            aligned = self._scatter_to_global(local_val, global_val, out_idx, in_idx)
+            if aligned is not None:
+                return aligned
+            logger.warning(
+                "Client %s: mask scatter for %s produced shape %s (expected %s); "
+                "keeping global value.", client_idx, key,
+                tuple(local_val.shape), tuple(global_val.shape))
+            return global_val.clone()
+
         if 'conv' in key and 'weight' in key and local_val.ndim == 4:
             return self._align_conv_weights(local_val, global_val)
         elif ('weight' in key or 'lora_' in key or 'gate' in key) and local_val.ndim == 2:
             return self._align_linear_weights(local_val, global_val)
         elif 'bias' in key and local_val.ndim == 1:
             return self._align_bias(local_val, global_val)
-        
-        logger.warning(f"Não foi possível alinhar {key}. Usando valor local.")
-        return local_val
-    
-    def _align_with_mask(self, local_val, global_val, mask_info):
-        aligned = torch.zeros_like(global_val)
-        if 'indices' in mask_info:
-            indices = mask_info['indices']
-            if len(indices) == len(local_val):
-                for i, idx in enumerate(indices):
-                    if idx is not None:
-                        aligned[idx] = local_val[i]
-        else:
-            slices = tuple(slice(0, min(l, g)) for l, g in zip(local_val.shape, global_val.shape))
-            aligned[slices] = local_val[slices]
-        return aligned
+
+        logger.warning(f"Não foi possível alinhar {key}. Preservando valor global.")
+        return global_val.clone()
 
     def _get_mask(self, local_val, global_val):
         mask = torch.zeros_like(global_val)
@@ -802,13 +896,19 @@ class FederatedLearningServer:
         except KeyError:
             return base_pruning_rate
         
-        training_time = client_info.get('training_time', 0)
-        last_training_time = client_info.get('last_training_time', training_time)
+        # ``training_time`` is initialised to None for every client, so a plain
+        # ``dict.get(key, default)`` returns None once the key exists. Coerce it
+        # before doing arithmetic (the previous code crashed on None * float).
+        training_time = client_info.get('training_time') or 0.0
+        last_training_time = client_info.get('last_training_time')
+        if last_training_time is None:
+            last_training_time = training_time
         client_info['last_training_time'] = training_time
-        
-        if training_time > last_training_time * 1.5:
+
+        time_threshold = getattr(self, 'time_threshold', None) or 0.0
+        if last_training_time > 0 and training_time > last_training_time * 1.5:
             adjustment = 0.05
-        elif training_time > self.time_threshold * 1.2:
+        elif time_threshold > 0 and training_time > time_threshold * 1.2:
             adjustment = 0.03
         else:
             adjustment = 0.0
@@ -909,6 +1009,7 @@ class FederatedLearningServer:
                 
                 masks.append(mask)
                 self.client_masks[client_id] = mask
+                self._build_client_mask_map(client_id, mask)
                 g_model_pruned = g_model_pruned.state_dict()
                 cnn_prune_time = time.time() - cnn_prune_start
                 self.clients_info[client_id]['server_pruning_time'] = cnn_prune_time
