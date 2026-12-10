@@ -44,11 +44,10 @@ DRIFT_CLIENTS="${DRIFT_CLIENTS:-$DEFAULT_DRIFT_CLIENTS}"
 
 DRIFT_ARGS=()
 DRIFT_TAG="nodrift"
-GLOBAL_EVAL="orig"
+GLOBAL_EVAL="both"
 if [ "$USE_DRIFT" = "1" ]; then
     DRIFT_ARGS=(--drift --drift-transform label_swap --drift-type abrupt --drift-round "$DRIFT_ROUND" --drift-clients "$DRIFT_CLIENTS" --drift-seed 1234)
     DRIFT_TAG="drift_r${DRIFT_ROUND}"
-    GLOBAL_EVAL="both"
 fi
 
 echo "============================================"
