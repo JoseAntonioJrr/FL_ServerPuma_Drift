@@ -1,6 +1,7 @@
 #!/bin/bash
 # Plano A (robusto, v3): compara baseline/QAT/QAD-híbrido/ASTRA-quantization-aware
-# sob drift abrupto label_swap. Usa 5 simulações (seeds 42,1042,2042,3042,4042).
+# Foco: comparação de Knowledge Distillation / objetivo local (SEM drift por padrão).
+# Usa 5 simulações (seeds 42,1042,2042,3042,4042).
 #
 # Uso (servidor):
 #   cd ~/pumadrift/FL_ServerPuma_Drift/src/system
@@ -13,9 +14,10 @@
 #   SEED=42              (default: 42; run.sh deriva seeds por simulação)
 #   BITS=8               (default: 8)
 #   ROUNDS=20            (default: 20)
-#   DRIFT_ROUND=10       (default: 10)
 #   CLIENTS_PER_ROUND=5  (default: 5)
 #   MAX_CLIENTS=20       (default: 20)
+#   USE_DRIFT=0|1        (default: 0 = sem drift; 1 = label_swap abrupto)
+#   DRIFT_ROUND=10       (default: 10, só se USE_DRIFT=1)
 #   METHODS="baseline qat qad_hybrid astra_qat"  (default: os 4 do plano A)
 set -euo pipefail
 
@@ -30,6 +32,7 @@ ROUNDS="${ROUNDS:-20}"
 DRIFT_ROUND="${DRIFT_ROUND:-10}"
 CLIENTS="${CLIENTS_PER_ROUND:-5}"
 MAX_CLIENTS="${MAX_CLIENTS:-20}"
+USE_DRIFT="${USE_DRIFT:-0}"
 METHODS="${METHODS:-baseline qat qad_hybrid astra_qat}"
 
 if [ "$MAX_CLIENTS" -lt 10 ]; then
@@ -39,12 +42,21 @@ else
 fi
 DRIFT_CLIENTS="${DRIFT_CLIENTS:-$DEFAULT_DRIFT_CLIENTS}"
 
+DRIFT_ARGS=()
+DRIFT_TAG="nodrift"
+GLOBAL_EVAL="orig"
+if [ "$USE_DRIFT" = "1" ]; then
+    DRIFT_ARGS=(--drift --drift-transform label_swap --drift-type abrupt --drift-round "$DRIFT_ROUND" --drift-clients "$DRIFT_CLIENTS" --drift-seed 1234)
+    DRIFT_TAG="drift_r${DRIFT_ROUND}"
+    GLOBAL_EVAL="both"
+fi
+
 echo "============================================"
-echo " QAD v3 - Plano A (matriz robusta)"
+echo " QAD v3 - Plano A (matriz robusta, KD)"
 echo "============================================"
 echo " methods=$METHODS"
 echo " prune=$PRUNE simulations=$SIMULATIONS seed_base=$SEED bits=$BITS"
-echo " rounds=$ROUNDS drift_round=$DRIFT_ROUND drift_clients=$DRIFT_CLIENTS"
+echo " rounds=$ROUNDS use_drift=$USE_DRIFT drift_tag=$DRIFT_TAG global_eval=$GLOBAL_EVAL"
 echo " clients_per_round=$CLIENTS max_clients=$MAX_CLIENTS"
 echo "============================================"
 
@@ -74,22 +86,17 @@ run_one() {
             echo "Unknown METHOD=$METHOD"; exit 2 ;;
     esac
 
-    local EXP_NAME="qad_v3_${METHOD}_w${BITS}_prune${PRUNE}"
+    local EXP_NAME="qad_v3_${DRIFT_TAG}_${METHOD}_w${BITS}_prune${PRUNE}"
     echo ""
     echo ">>> [$(date '+%F %T')] START method=$METHOD exp=$EXP_NAME objective=$OBJECTIVE fake_bits=$FAKE_BITS ce=$CE_WEIGHT dist=$DISTANCE"
-    local LOG="../../qad_v3_${METHOD}_w${BITS}_prune${PRUNE}.log"
+    local LOG="../../${EXP_NAME}.log"
 
     ./run.sh \
         --partition-source astra \
         -d Cifar10 \
         --dirichlet-alpha 0.1 \
         --partition-seed 42 \
-        --drift \
-        --drift-transform label_swap \
-        --drift-type abrupt \
-        --drift-round "$DRIFT_ROUND" \
-        --drift-clients "$DRIFT_CLIENTS" \
-        --drift-seed 1234 \
+        ${DRIFT_ARGS[@]+"${DRIFT_ARGS[@]}"} \
         --model cnn \
         --astra \
         --rounds "$ROUNDS" \
@@ -99,7 +106,7 @@ run_one() {
         --prune "$PRUNE" \
         --ala 1 \
         --no-quant \
-        --global-eval both \
+        --global-eval "$GLOBAL_EVAL" \
         --deterministic-selection \
         --train-augment astra \
         --local-objective "$OBJECTIVE" \
@@ -126,7 +133,7 @@ done
 
 echo ""
 echo "============================================"
-echo " Plano A concluído. Resultados em src/results/qad_v3_*_w${BITS}_prune${PRUNE}/"
+echo " Plano A concluído. Resultados em src/results/qad_v3_${DRIFT_TAG}_*_w${BITS}_prune${PRUNE}/"
 echo " Resumo:"
-echo "   cd src && uv run python system/analyze_qad_pilot.py results/qad_v3_*_w${BITS}_prune${PRUNE} --output system/qad_v3_prune${PRUNE}_summary.csv"
+echo "   cd src && uv run python system/analyze_qad_pilot.py results/qad_v3_${DRIFT_TAG}_*_w${BITS}_prune${PRUNE} --output system/qad_v3_${DRIFT_TAG}_prune${PRUNE}_summary.csv"
 echo "============================================"
