@@ -171,13 +171,17 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
 
     # ASTRA starts the student from the received global state. FedALA's
     # personalized initialization would change the reference in Eq. 2.
+    # QAD also needs the frozen round-global teacher (and reference for proximal)
+    # even in the standard (non-ASTRA) scenario.
     reference_params = None
     teacher = None
-    if astra_enabled:
+    needs_reference = astra_enabled or (local_objective == 'qad')
+    if needs_reference:
         reference_params = {name: p.detach().clone() for name, p in model.named_parameters()
                             if p.requires_grad}
         needs_teacher = (local_objective == 'qad' or
-                         (local_objective == 'astra' and astra_config['alpha'] > 0))
+                         (astra_enabled and local_objective == 'astra'
+                          and astra_config and astra_config.get('alpha', 0) > 0))
         if needs_teacher:
             teacher = copy.deepcopy(model).eval()
             for p in teacher.parameters():
@@ -265,10 +269,11 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
                 if isinstance(output, dict):
                     output = output["logits"]
 
-                if astra_enabled and local_objective == 'qad':
+                if local_objective == 'qad':
+                    mu = astra_config['mu'] if astra_config else 0.0
                     loss = qad_loss(
                         output, teacher_logits, model, reference_params,
-                        astra_config['mu'], beta=qad_beta,
+                        mu, beta=qad_beta,
                         temperature=qad_temperature, labels=y,
                         ce_weight=qad_ce_weight)
                 elif astra_enabled and local_objective == 'astra':
