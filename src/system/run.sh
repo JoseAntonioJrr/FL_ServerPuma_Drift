@@ -494,8 +494,7 @@ if [ "$EVAL_QUANT_BITS" -ne 0 ] && { [ "$EVAL_QUANT_BITS" -lt 2 ] || [ "$EVAL_QU
 fi
 if [ "$LOCAL_OBJECTIVE" = "qad" ]; then
     if [ "$ASTRA" -ne 1 ]; then
-        echo "[ERRO] QAD requer --astra para receber a configuração e referência global por round."
-        exit 1
+        echo "[AVISO] QAD sem --astra: sem config ASTRA (mu proximal=0). Teacher global congelado + fake-quant ativos."
     fi
     if [ "$MODEL" != "cnn" ]; then
         echo "[ERRO] O piloto QAD está validado apenas para --model cnn."
