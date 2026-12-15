@@ -270,7 +270,7 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
                     output = output["logits"]
 
                 if local_objective == 'qad':
-                    mu = astra_config['mu'] if astra_config else 0.0
+                    mu = (astra_config or {}).get('mu', 0.0)
                     loss = qad_loss(
                         output, teacher_logits, model, reference_params,
                         mu, beta=qad_beta,
