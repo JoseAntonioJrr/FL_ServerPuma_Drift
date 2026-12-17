@@ -1936,6 +1936,7 @@ def parse_args():
     parser.add_argument('--qad-beta', type=float, default=1.0)
     parser.add_argument('--qad-temperature', type=float, default=1.0)
     parser.add_argument('--qad-ce-weight', type=float, default=0.0)
+    parser.add_argument('--qad-mu', type=float, default=0.0)
     parser.add_argument('--bin-distance-strength', type=float, default=0.0)
     return parser.parse_args()
 

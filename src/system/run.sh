@@ -153,6 +153,7 @@ FAKE_QUANT_LAYERS="all"
 QAD_BETA="1.0"
 QAD_TEMPERATURE="1.0"
 QAD_CE_WEIGHT="0.0"
+QAD_MU="0.0"
 BIN_DISTANCE_STRENGTH="0.0"
 
 # ---- Função de Ajuda ----
@@ -249,6 +250,7 @@ Opções ASTRA & Reprodutibilidade:
   --qad-beta <val>            Peso do KL no QAD (padrão: 1.0)
   --qad-temperature <val>     Temperatura do QAD (padrão: 1.0)
   --qad-ce-weight <val>       Peso CE; 0 executa QAD puro
+  --qad-mu <val>              Proximal mu do QAD sem ASTRA (padrão: 0.0)
   --bin-distance-strength <v> Modulação QRPK-inspired; 0 desativa
   --client-seed               Ativa seed determinística por cliente (automático em --partition-source astra)
 
@@ -405,6 +407,7 @@ while [ $# -gt 0 ]; do
         --qad-beta) QAD_BETA="$2"; shift 2 ;;
         --qad-temperature) QAD_TEMPERATURE="$2"; shift 2 ;;
         --qad-ce-weight) QAD_CE_WEIGHT="$2"; shift 2 ;;
+        --qad-mu) QAD_MU="$2"; shift 2 ;;
         --bin-distance-strength) BIN_DISTANCE_STRENGTH="$2"; shift 2 ;;
 
         *) echo "❌ Argumento desconhecido: $1"; exit 1 ;;
@@ -554,7 +557,7 @@ fi
 if [ "$ASTRA" -eq 1 ] || [ "$PARTITION_SOURCE" = "astra" ]; then
     echo "  ASTRA: enabled=$ASTRA | partição=$PARTITION_SOURCE (α=$DIRICHLET_ALPHA, seed=$PARTITION_SEED) | global-eval=$GLOBAL_EVAL | augment=$TRAIN_AUGMENT"
 fi
-echo "  Objetivo local: $LOCAL_OBJECTIVE | fake-quant=${FAKE_QUANT_BITS}bit, eval-quant=${EVAL_QUANT_BITS}bit ($FAKE_QUANT_LAYERS) | QAD beta=$QAD_BETA CE=$QAD_CE_WEIGHT T=$QAD_TEMPERATURE | bin-distance=$BIN_DISTANCE_STRENGTH"
+echo "  Objetivo local: $LOCAL_OBJECTIVE | fake-quant=${FAKE_QUANT_BITS}bit, eval-quant=${EVAL_QUANT_BITS}bit ($FAKE_QUANT_LAYERS) | QAD beta=$QAD_BETA CE=$QAD_CE_WEIGHT T=$QAD_TEMPERATURE mu=$QAD_MU | bin-distance=$BIN_DISTANCE_STRENGTH"
 if [ "$DRIFT" -eq 1 ] || [ "$DATASET" = "Cifar10_drift" ]; then
     echo "  Concept Drift: ATIVADO (Tipo: $DRIFT_TYPE | Round: $DRIFT_ROUND | Duração: $DRIFT_LENGTH | Clientes: $DRIFT_CLIENTS)"
 fi
@@ -762,7 +765,7 @@ for RUN in $(seq $START_RUN $END_RUN); do
         --run-id $RUN \
         --exp-name $EXP_NAME \
         --timestamp $TIMESTAMP"
-    SERVER_CMD="$SERVER_CMD --local-objective $LOCAL_OBJECTIVE --fake-quant-bits $FAKE_QUANT_BITS --eval-quant-bits $EVAL_QUANT_BITS --fake-quant-layers $FAKE_QUANT_LAYERS --qad-beta $QAD_BETA --qad-temperature $QAD_TEMPERATURE --qad-ce-weight $QAD_CE_WEIGHT --bin-distance-strength $BIN_DISTANCE_STRENGTH"
+    SERVER_CMD="$SERVER_CMD --local-objective $LOCAL_OBJECTIVE --fake-quant-bits $FAKE_QUANT_BITS --eval-quant-bits $EVAL_QUANT_BITS --fake-quant-layers $FAKE_QUANT_LAYERS --qad-beta $QAD_BETA --qad-temperature $QAD_TEMPERATURE --qad-ce-weight $QAD_CE_WEIGHT --qad-mu $QAD_MU --bin-distance-strength $BIN_DISTANCE_STRENGTH"
     if [ "$ADAPTIVE_PACA" -eq 1 ]; then
         SERVER_CMD="$SERVER_CMD --adaptive-paca"
         if [ -n "$ADAPTIVE_PACA_MIN" ]; then
@@ -873,7 +876,7 @@ for RUN in $(seq $START_RUN $END_RUN); do
             --run-id $RUN \
             --exp-name $EXP_NAME \
             --timestamp $TIMESTAMP"
-        CLIENT_CMD="$CLIENT_CMD --local-objective $LOCAL_OBJECTIVE --fake-quant-bits $FAKE_QUANT_BITS --fake-quant-layers $FAKE_QUANT_LAYERS --qad-beta $QAD_BETA --qad-temperature $QAD_TEMPERATURE --qad-ce-weight $QAD_CE_WEIGHT --bin-distance-strength $BIN_DISTANCE_STRENGTH"
+        CLIENT_CMD="$CLIENT_CMD --local-objective $LOCAL_OBJECTIVE --fake-quant-bits $FAKE_QUANT_BITS --fake-quant-layers $FAKE_QUANT_LAYERS --qad-beta $QAD_BETA --qad-temperature $QAD_TEMPERATURE --qad-ce-weight $QAD_CE_WEIGHT --qad-mu $QAD_MU --bin-distance-strength $BIN_DISTANCE_STRENGTH"
         if [ "$DELTA_CODING" -eq 1 ]; then
             CLIENT_CMD="$CLIENT_CMD --delta-coding"
         fi

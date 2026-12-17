@@ -122,7 +122,7 @@ def map_sequential_to_simplemodel(state_dict):
 def local_training(model, state_dict, prune, train_loader, test_loader, learning_rate=0.01, round_num=2, alaarg=1, ala=None, model_type='cnn', run_config=None, grad_accum=None, astra_config=None, local_epochs=None,
                    local_objective='astra', fake_quant_bits=0, qad_beta=1.0,
                    qad_temperature=1.0, qad_ce_weight=0.0,
-                   bin_distance_strength=0.0, fake_quant_layers='all'):
+                   bin_distance_strength=0.0, fake_quant_layers='all', qad_mu=0.0):
     # Verifica se os pesos precisam ser desquantizados (se não forem tensores)
     if state_dict and not isinstance(next(iter(state_dict.values())), torch.Tensor):
         state_dict = dequantization(state_dict)
@@ -270,7 +270,7 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
                     output = output["logits"]
 
                 if local_objective == 'qad':
-                    mu = (astra_config or {}).get('mu', 0.0)
+                    mu = (astra_config or {}).get('mu', qad_mu)
                     loss = qad_loss(
                         output, teacher_logits, model, reference_params,
                         mu, beta=qad_beta,
@@ -613,6 +613,8 @@ def parse_args():
     parser.add_argument('--qad-temperature', type=float, default=1.0, help='Temperatura do QAD')
     parser.add_argument('--qad-ce-weight', type=float, default=0.0,
                         help='Peso CE no QAD (0 = QAD puro; >0 = adaptação híbrida)')
+    parser.add_argument('--qad-mu', type=float, default=0.0,
+                        help='Proximal mu para QAD no modo sem ASTRA (0 desativa)')
     parser.add_argument('--bin-distance-strength', type=float, default=0.0,
                         help='Força da modulação QRPK-inspired dos gradientes')
 
@@ -987,6 +989,7 @@ def main():
                     qad_ce_weight=args.qad_ce_weight,
                     bin_distance_strength=args.bin_distance_strength,
                     fake_quant_layers=args.fake_quant_layers,
+                    qad_mu=getattr(args, 'qad_mu', 0.0),
                 )
                 client_training_time = time.time() - train_start
                 if personalized_acc is not None:
