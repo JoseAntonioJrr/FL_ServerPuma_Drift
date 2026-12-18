@@ -625,7 +625,9 @@ def build_scheduler(optimizer, config):
 
 
 def train_epoch(model, loader, optimizer, sparse_optimizer=None, sparse_lambda=0.0, accumulation_steps=1,
-                astra_reference=None, astra_teacher=None, astra_mu=0.0, astra_alpha=0.0, astra_temperature=3.0):
+                astra_reference=None, astra_teacher=None, astra_mu=0.0, astra_alpha=0.0, astra_temperature=3.0,
+                local_objective='astra', fake_quant_bits=0, fake_quant_layers='all',
+                qad_beta=1.0, qad_temperature=1.0, qad_ce_weight=0.0, bin_distance_strength=0.0):
     """
     Loop de Treino por Época com suporte a Gradient Accumulation.
     Calcula a perda CE (Cross-Entropy Loss) e a penalidade de esparsidade, executando o backpropagation 
@@ -637,6 +639,17 @@ def train_epoch(model, loader, optimizer, sparse_optimizer=None, sparse_lambda=0
     total_loss = 0.0
     
     device = next(model.parameters()).device
+
+    # QAD/fake-quant helpers (lazy import to keep clip path light when unused)
+    fq_restore = None
+    apply_bin_distance = None
+    qad_loss_fn = None
+    if fake_quant_bits or local_objective == 'qad' or bin_distance_strength:
+        from utils.fl_math import fake_quantize_model_weights_, restore_master_weights_, apply_bin_distance_gradient_modulation
+        from astra import qad_loss as _qad_loss
+        fq_restore = (fake_quantize_model_weights_, restore_master_weights_)
+        apply_bin_distance = apply_bin_distance_gradient_modulation
+        qad_loss_fn = _qad_loss
 
     # Ativa o schedule linear de lambda (ex: 3e-4 → 7e-4) para aumentar a pressão
     # de esparsidade. No FL, o otimizador é recriado a cada rodada, então avançamos
@@ -673,35 +686,57 @@ def train_epoch(model, loader, optimizer, sparse_optimizer=None, sparse_lambda=0
         pixel_values = pixel_values.to(device, dtype=model_dtype)
         labels = labels.to(device)
 
-        outputs = model(pixel_values=pixel_values, labels=labels)
-        ce_loss = outputs["loss"]
-        loss = ce_loss / accumulation_steps
-
-        # ASTRA proximal penalty (mu/2 * sum squared L2 vs received model)
-        if astra_reference is not None and astra_mu:
-            prox = torch.tensor(0.0, device=pixel_values.device, dtype=pixel_values.dtype)
-            for name, p in model.named_parameters():
-                if p.requires_grad and name in astra_reference:
-                    ref = astra_reference[name]
-                    if ref.shape == p.shape:
-                        prox = prox + (p - ref.to(device=p.device, dtype=p.dtype)).pow(2).sum()
-            loss = loss + (astra_mu / 2.0) * prox / accumulation_steps
-
-        # ASTRA knowledge distillation (teacher frozen, temperature-scaled KL)
-        if astra_teacher is not None and astra_alpha and astra_alpha > 0:
+        # Teacher logits (for ASTRA KD or QAD)
+        t_logits = None
+        if astra_teacher is not None and (local_objective == 'qad' or astra_alpha > 0):
             with torch.no_grad():
                 t_out = astra_teacher(pixel_values=pixel_values)
                 t_logits = t_out["logits"] if isinstance(t_out, dict) else t_out
-            s_logits = outputs["logits"]
-            T = astra_temperature
-            kd = F.kl_div(
-                F.log_softmax(s_logits.float() / T, dim=1),
-                F.softmax(t_logits.float() / T, dim=1),
-                reduction="batchmean",
-            )
-            loss = loss + (astra_alpha * T * T * kd) / accumulation_steps
+
+        master_backups = {}
+        if fake_quant_bits and fq_restore is not None:
+            master_backups = fq_restore[0](model, fake_quant_bits, fake_quant_layers)
+
+        outputs = model(pixel_values=pixel_values, labels=labels)
+        ce_loss = outputs["loss"]
+        s_logits = outputs["logits"]
+
+        if local_objective == 'qad' and qad_loss_fn is not None:
+            loss = qad_loss_fn(
+                s_logits, t_logits, model, astra_reference,
+                astra_mu, beta=qad_beta, temperature=qad_temperature,
+                labels=labels, ce_weight=qad_ce_weight) / accumulation_steps
+            ce_loss_for_log = F.cross_entropy(s_logits, labels)
+        else:
+            loss = ce_loss / accumulation_steps
+            ce_loss_for_log = ce_loss
+
+            # ASTRA proximal penalty (mu/2 * sum squared L2 vs received model)
+            if astra_reference is not None and astra_mu:
+                prox = torch.tensor(0.0, device=pixel_values.device, dtype=pixel_values.dtype)
+                for name, p in model.named_parameters():
+                    if p.requires_grad and name in astra_reference:
+                        ref = astra_reference[name]
+                        if ref.shape == p.shape:
+                            prox = prox + (p - ref.to(device=p.device, dtype=p.dtype)).pow(2).sum()
+                loss = loss + (astra_mu / 2.0) * prox / accumulation_steps
+
+            # ASTRA knowledge distillation (teacher frozen, temperature-scaled KL)
+            if t_logits is not None and astra_alpha and astra_alpha > 0:
+                T = astra_temperature
+                kd = F.kl_div(
+                    F.log_softmax(s_logits.float() / T, dim=1),
+                    F.softmax(t_logits.float() / T, dim=1),
+                    reduction="batchmean",
+                )
+                loss = loss + (astra_alpha * T * T * kd) / accumulation_steps
 
         loss.backward()
+
+        if master_backups and fq_restore is not None:
+            fq_restore[1](model, master_backups)
+        if bin_distance_strength and apply_bin_distance is not None and fake_quant_bits:
+            apply_bin_distance(model, fake_quant_bits, bin_distance_strength, fake_quant_layers)
 
         if (step + 1) % accumulation_steps == 0 or (step + 1) == len(loader):
             optimizer.step()

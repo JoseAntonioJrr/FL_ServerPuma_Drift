@@ -226,11 +226,18 @@ def local_training(model, state_dict, prune, train_loader, test_loader, learning
         accumulation_steps = grad_accum if grad_accum is not None else (run_config.get("training", {}).get("gradient_accumulation_steps", 4) if run_config else 4)
         for ep in range(eff_local_epochs):
             metrics = train_epoch(model, train_loader, optimizer, sparse_optimizer, sparse_lambda, accumulation_steps=accumulation_steps,
-                                 astra_reference=reference_params if astra_enabled else None,
-                                 astra_teacher=teacher if astra_enabled else None,
-                                 astra_mu=astra_config.get('mu', 0.0) if astra_enabled and astra_config else 0.0,
+                                 astra_reference=reference_params if (astra_enabled or local_objective == 'qad') else None,
+                                 astra_teacher=teacher if (astra_enabled or local_objective == 'qad') else None,
+                                 astra_mu=(astra_config or {}).get('mu', qad_mu),
                                  astra_alpha=astra_config.get('alpha', 0.0) if astra_enabled and astra_config else 0.0,
-                                 astra_temperature=astra_config.get('temperature', 3.0) if astra_enabled and astra_config else 3.0)
+                                 astra_temperature=astra_config.get('temperature', 3.0) if astra_enabled and astra_config else 3.0,
+                                 local_objective=local_objective,
+                                 fake_quant_bits=fake_quant_bits,
+                                 fake_quant_layers=fake_quant_layers,
+                                 qad_beta=qad_beta,
+                                 qad_temperature=qad_temperature,
+                                 qad_ce_weight=qad_ce_weight,
+                                 bin_distance_strength=bin_distance_strength)
             logger.info(f"Local Epoch {ep+1}/{eff_local_epochs} - CE Loss: {metrics['ce_loss']:.4f} | Sparse Loss: {metrics['sparse_loss']:.4f}")
     else:
         # --- DIAGNÓSTICO: Contagem de parâmetros treináveis ---

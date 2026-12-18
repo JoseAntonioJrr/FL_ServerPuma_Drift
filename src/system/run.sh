@@ -499,9 +499,12 @@ if [ "$LOCAL_OBJECTIVE" = "qad" ]; then
     if [ "$ASTRA" -ne 1 ]; then
         echo "[AVISO] QAD sem --astra: sem config ASTRA (mu proximal=0). Teacher global congelado + fake-quant ativos."
     fi
-    if [ "$MODEL" != "cnn" ]; then
-        echo "[ERRO] O piloto QAD está validado apenas para --model cnn."
+    if [ "$MODEL" != "cnn" ] && [ "$MODEL" != "clip" ] && [ "$MODEL" != "slm" ]; then
+        echo "[ERRO] QAD suporta apenas --model cnn, clip ou slm."
         exit 1
+    fi
+    if [ "$MODEL" != "cnn" ]; then
+        echo "[AVISO] QAD em $MODEL é experimental (validado principalmente em cnn)."
     fi
     if [ "$FAKE_QUANT_BITS" -eq 0 ]; then
         echo "[ERRO] QAD requer --fake-quant-bits >= 2."
