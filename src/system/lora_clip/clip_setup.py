@@ -645,10 +645,10 @@ def train_epoch(model, loader, optimizer, sparse_optimizer=None, sparse_lambda=0
     apply_bin_distance = None
     qad_loss_fn = None
     if fake_quant_bits or local_objective == 'qad' or bin_distance_strength:
-        from utils.fl_math import fake_quantize_model_weights_, restore_master_weights_, apply_bin_distance_gradient_modulation
+        from utils.fl_math import fake_quantize_model_weights_, restore_master_weights_, apply_bin_distance_gradients_
         from astra import qad_loss as _qad_loss
         fq_restore = (fake_quantize_model_weights_, restore_master_weights_)
-        apply_bin_distance = apply_bin_distance_gradient_modulation
+        apply_bin_distance = apply_bin_distance_gradients_
         qad_loss_fn = _qad_loss
 
     # Ativa o schedule linear de lambda (ex: 3e-4 → 7e-4) para aumentar a pressão
